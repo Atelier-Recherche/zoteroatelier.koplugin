@@ -24,6 +24,15 @@ do
 end
 local logger = require("logger")
 local ZoteroAPI = require("zoteroapi")
+local lfs = require("libs/libkoreader-lfs")
+
+local AnnotationCache
+do
+    local ok, mod = pcall(require, "annotation_cache")
+    if ok and mod then
+        AnnotationCache = mod
+    end
+end
 
 local AnnotationPanel = {}
 
@@ -315,6 +324,90 @@ local function buildLocalOnlyList(ui, file_path)
     return collectLocalAnnotations(ui, file_path)
 end
 
+local function localAnnotationCount(ui, file_path)
+    if ui and ui.annotation and type(ui.annotation.annotations) == "table" then
+        return #ui.annotation.annotations
+    end
+    if ui and ui.doc_settings then
+        local anns = ui.doc_settings:readSetting("annotations")
+        if type(anns) == "table" then
+            return #anns
+        end
+    end
+    if file_path then
+        local ok, n = pcall(function()
+            local ds = DocSettings:open(file_path)
+            local anns = ds:readSetting("annotations", {}) or {}
+            ds:close()
+            return #anns
+        end)
+        if ok then
+            return n
+        end
+    end
+    return 0
+end
+
+local function fileMtimeSize(file_path)
+    local mtime, size = 0, 0
+    if not file_path then
+        return mtime, size
+    end
+    pcall(function()
+        local attr = lfs.attributes(file_path)
+        if attr then
+            mtime = attr.modification or 0
+            size = attr.size or 0
+        end
+    end)
+    return mtime, size
+end
+
+local function buildPanelFingerprint(ui, file_path, attachment_key)
+    if not AnnotationCache or not AnnotationCache.panelFingerprint then
+        return nil
+    end
+    local lib_version = 0
+    pcall(function()
+        lib_version = ZoteroAPI.getUserLibraryVersion() or 0
+    end)
+    local mtime, size = fileMtimeSize(file_path)
+    return AnnotationCache.panelFingerprint({
+        libVersion = lib_version,
+        attachment_key = attachment_key,
+        local_count = localAnnotationCount(ui, file_path),
+        mtime = mtime,
+        size = size,
+    })
+end
+
+local function storePanelMerged(ui, file_path, list, attachment_key)
+    if not AnnotationCache or not AnnotationCache.setPanelMerged then
+        return
+    end
+    local fp = buildPanelFingerprint(ui, file_path, attachment_key)
+    if not fp then
+        return
+    end
+    AnnotationCache.setPanelMerged(file_path, fp, list, attachment_key)
+end
+
+local function tryLoadPanelMerged(ui, file_path)
+    if not AnnotationCache then
+        return nil
+    end
+    local peeked = AnnotationCache.peekPanelMerged and AnnotationCache.peekPanelMerged(file_path)
+    local attachment_key = peeked and peeked.attachment_key or nil
+    if not attachment_key and ui and ui._zotero_panel_attached_key then
+        attachment_key = ui._zotero_panel_attached_key
+    end
+    local fp = buildPanelFingerprint(ui, file_path, attachment_key)
+    if not fp then
+        return nil
+    end
+    return AnnotationCache.getPanelMerged(file_path, fp)
+end
+
 local function appendZoteroDbAnnotations(list, attachment_key)
     if not attachment_key then
         return list
@@ -449,18 +542,32 @@ function AnnotationPanel.show(ui, opts)
     local filter = opts.filter or ""
     local is_pdf = ui.document.is_pdf and true or false
 
+    -- Session cache: reopen panel without re-scanning when nothing changed.
+    local cached_panel = tryLoadPanelMerged(ui, file_path)
+    local cache_hit = cached_panel and type(cached_panel.list) == "table"
+
     -- INSTANT: sidecar/live only. Never touch Zotero DB or PDF here
     -- (findAttachmentKeyByFilePath can take tens of seconds on large libraries).
-    local annotations = buildLocalOnlyList(ui, file_path)
-    local items = annotationsToItems(annotations, filter)
-    local attachment_key = nil
-    local pdf_embedded_count = 0
+    local annotations = cache_hit and cached_panel.list or buildLocalOnlyList(ui, file_path)
+    local items, pdf_embedded_count = annotationsToItems(annotations, filter)
+    local attachment_key = cache_hit and cached_panel.attachment_key or nil
+    pdf_embedded_count = pdf_embedded_count or 0
 
-    table.insert(items, 1, {
-        text = "… " .. _("Loading…"),
-        ann = { _scanningPlaceholder = true },
-        index = 0,
-    })
+    if not cache_hit then
+        table.insert(items, 1, {
+            text = "… " .. _("Loading…"),
+            ann = { _scanningPlaceholder = true },
+            index = 0,
+        })
+    elseif #items == 0 then
+        items = {
+            {
+                text = _("No annotations in this document."),
+                ann = { _scanningPlaceholder = true },
+                index = 0,
+            },
+        }
+    end
 
     local use_side = ZoteroAPI.getLargeScreenAnnotationPanel() and ZoteroAPI.isLargeScreen()
     local panel_w = use_side and math.floor(Screen:getWidth() * 0.38) or nil
@@ -483,8 +590,13 @@ function AnnotationPanel.show(ui, opts)
         AnnotationPanel.show(ui, { filter = new_filter or filter, plugin = opts.plugin })
     end
 
+    local initial_status = cache_hit and nil or _("Loading…")
+    if cache_hit and pdf_embedded_count > 0 then
+        initial_status = "PDF " .. tostring(pdf_embedded_count)
+    end
+
     menu = Menu:new({
-        title = panelTitle(#items, filter, _("Loading…")),
+        title = panelTitle(#items, filter, initial_status),
         item_table = items,
         is_borderless = not use_side,
         is_popout = not use_side,
@@ -718,11 +830,17 @@ function AnnotationPanel.show(ui, opts)
         end
     end)
 
+    -- Cache hit: list already complete — skip Zotero lookup / PDF scan.
+    if cache_hit then
+        return
+    end
+
     -- Parallel background: Zotero lookup + chunked PDF scan (each refreshes when ready).
     local zotero_done = false
     local pdf_done = not is_pdf
     local embedded = {}
     local pdf_pct = 0
+    local last_merged_list = nil
 
     local function rebuildMerged(status_suffix, show_placeholder)
         if closed or not ui or not ui.document or ui.document.file ~= file_path then
@@ -735,6 +853,7 @@ function AnnotationPanel.show(ui, opts)
         if pdf_done then
             list = appendPdfEmbedded(list, opts.plugin, ui, embedded)
         end
+        last_merged_list = list
         items, pdf_embedded_count = annotationsToItems(list, filter)
         if show_placeholder then
             table.insert(items, 1, {
@@ -757,6 +876,9 @@ function AnnotationPanel.show(ui, opts)
         end
         -- Title/items only — no forceRePaint (triggers ANR dialogs on e-ink).
         refreshMenu(menu, items, filter, suffix)
+        if zotero_done and pdf_done and not show_placeholder and last_merged_list then
+            storePanelMerged(ui, file_path, last_merged_list, attachment_key)
+        end
     end
 
     UIManager:scheduleIn(0.05, function()
@@ -777,6 +899,10 @@ function AnnotationPanel.show(ui, opts)
             UIManager:scheduleIn(0.2, function()
                 if not closed and ui and ui.document and ui.document.file == file_path then
                     pcall(ensureAttached, ui, file_path, attachment_key)
+                    -- Attach may rewrite sidecar; refresh merge + cache.
+                    if not closed then
+                        rebuildMerged(nil, not pdf_done)
+                    end
                 end
             end)
         end

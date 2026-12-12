@@ -1156,6 +1156,13 @@ function PdfEmbedded.clearCache(file_path)
             end
         end
     end
+    -- Drop session panel/db merge cache for this path (or all).
+    pcall(function()
+        local AnnotationCache = require("annotation_cache")
+        if AnnotationCache and AnnotationCache.invalidate then
+            AnnotationCache.invalidate(file_path or "all")
+        end
+    end)
 end
 
 function PdfEmbedded.deleteFromPdf(ui, ann)

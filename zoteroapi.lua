@@ -20,6 +20,20 @@ end
 -- For my annotation routines:
 local DocSettings = require("docsettings")
 
+local AnnotationCache
+do
+    local ok, mod = pcall(require, "annotation_cache")
+    if ok and mod then
+        AnnotationCache = mod
+    end
+end
+
+local function annotCacheInvalidate(what)
+    if AnnotationCache and AnnotationCache.invalidate then
+        pcall(AnnotationCache.invalidate, what)
+    end
+end
+
 -- Functions expect config parameter, a lua table with the following keys:
 -- zotero_dir: Path to a directory where cache files will be stored
 -- api_key: self-explanatory
@@ -584,6 +598,7 @@ end
 
 -- TODO: call this at appropriate time
 function API.closeDB()
+    annotCacheInvalidate("all")
     if API.db ~= nil then
         API.db:close()
     end
@@ -2325,6 +2340,12 @@ local _file_to_key_cache = {}
 function API.clearAttachmentPathCache()
     _file_to_key_cache = {}
     API._inferred_desktop_root = nil
+    annotCacheInvalidate("all")
+end
+
+--- Invalidate session annotation list / panel cache (attachment key, file path, or all).
+function API.invalidateAnnotationCache(what)
+    annotCacheInvalidate(what)
 end
 
 -- One-shot: rewrite attachments: paths to absolute desktop paths when possible.
@@ -3622,6 +3643,7 @@ function API.refreshAttachmentAnnotationsFromServer(parent_key, known_sidecar_ke
             tostring(used_url)
         )
     )
+    annotCacheInvalidate(parent_key)
     return true, remote_keys
 end
 
@@ -4403,6 +4425,11 @@ function API.syncAnnotationsForAttachment(key, file_path, opts)
     end
     stmt_ts:close()
 
+    annotCacheInvalidate(key)
+    if file_path then
+        annotCacheInvalidate(file_path)
+    end
+
     return upload_fails, delete_fails, update_fails
 end
 
@@ -4452,6 +4479,8 @@ function API.upsertCreatedAnnotationItem(created, parent_key, request_payload)
     end)
     if not ok then
         logger.err("Zotero: upsertCreatedAnnotationItem failed for ", key, ": ", err)
+    elseif parent_key then
+        annotCacheInvalidate(parent_key)
     end
 end
 
@@ -5615,14 +5644,40 @@ function API.attachItemAnnotations(item, annotation_callback, filePathOverride, 
                     end
                 end
             end
-            local bbox_ok, bbox_err = pcall(function()
-                page_dimensions = Annotations.getPageDimensions(filePath, pages_needed) or {}
-            end)
-            if not bbox_ok then
-                logger.err("Zotero: getPageDimensions crashed: ", bbox_err)
-                page_dimensions = {}
+            -- Reuse sidecar page_bboxes; only compute missing pages.
+            local cached_bboxes = docSettings:readSetting("page_bboxes") or {}
+            local function bboxForPage(store, pageno)
+                if store == nil or pageno == nil then
+                    return nil
+                end
+                return store[pageno] or store[tostring(pageno)] or store[tonumber(pageno)]
             end
-            docSettings:saveSetting("page_bboxes", page_dimensions)
+            local missing = {}
+            local missing_count = 0
+            for page, _ in pairs(pages_needed) do
+                local hit = bboxForPage(cached_bboxes, page)
+                if hit then
+                    page_dimensions[page] = hit
+                else
+                    missing[page] = true
+                    missing_count = missing_count + 1
+                end
+            end
+            if missing_count > 0 then
+                local fresh = {}
+                local bbox_ok, bbox_err = pcall(function()
+                    fresh = Annotations.getPageDimensions(filePath, missing) or {}
+                end)
+                if not bbox_ok then
+                    logger.err("Zotero: getPageDimensions crashed: ", bbox_err)
+                    fresh = {}
+                end
+                for page, dims in pairs(fresh) do
+                    page_dimensions[page] = dims
+                    cached_bboxes[page] = dims
+                end
+            end
+            docSettings:saveSetting("page_bboxes", cached_bboxes)
         end
 
         for key, itemInfo in pairs(zoteroItems) do
@@ -5715,6 +5770,10 @@ function API.attachItemAnnotations(item, annotation_callback, filePathOverride, 
         )
     end
     docSettings:flush()
+    if needs_pull then
+        annotCacheInvalidate(itemKey)
+        annotCacheInvalidate(filePath)
+    end
     if failed > 0 and applied == 0 and zotCount > 0 then
         return "Error: could not attach Zotero annotations"
     end
@@ -5808,6 +5867,13 @@ function API.listAttachmentAnnotations(attachment_key)
     if attachment_key == nil then
         return results
     end
+    local lib_version = API.getUserLibraryVersion()
+    if AnnotationCache and AnnotationCache.getDbAnnots then
+        local hit = AnnotationCache.getDbAnnots(attachment_key, lib_version)
+        if hit then
+            return hit
+        end
+    end
     local db = API.openDB()
     local stmt = db:prepare(ZOTERO_GET_ITEM_ANNOTATIONS_INFO)
     local row = stmt:bind(attachment_key):step()
@@ -5838,6 +5904,9 @@ function API.listAttachmentAnnotations(attachment_key)
         row = stmt:step(row)
     end
     stmt:close()
+    if AnnotationCache and AnnotationCache.setDbAnnots then
+        AnnotationCache.setDbAnnots(attachment_key, lib_version, results)
+    end
     return results
 end
 
